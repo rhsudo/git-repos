@@ -62,7 +62,7 @@ func (gr *GitCtx) AddTimestampToString(timestamp string) (string, error) {
 
 // AddToFile appends the GitRepo object to the end of the file
 func (gr *GitCtx) AddToFile(filename string) error {
-	f, err := os.OpenFile(filename, os.O_APPEND|os.O_WRONLY, 0644)
+	f, err := os.OpenFile(filename, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0644)
 	if err != nil {
 		return err
 	}

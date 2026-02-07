@@ -1,13 +1,13 @@
 .DEFAULT_GOAL := help
 .PHONY: build test coverage clean help
 
-build:
+build: ## Build the git-repos binary
 	@go build -o $(PWD)/bin/git-repos . && which git-repos
 
-test:
+test: ## Run tests
 	@go test -v ./...
 
-coverage:
+coverage: ## Run tests and generate coverage report
 	@go test -v -coverprofile=coverage.out ./...
 	@go tool cover -html=coverage.out -o cover.html
 	@if ! command -v live-server &> /dev/null; then \
@@ -19,9 +19,11 @@ coverage:
 		echo "  bun add -g live-server"; \
 		exit 1; \
 	fi
+
+coverage-web: coverage ## Open coverage report in web browser
 	@live-server cover.html
 
-clean:
+clean: ## Clean up generated files
 	@rm -rf cover.html coverage.out
 
 help: ## Show this help
