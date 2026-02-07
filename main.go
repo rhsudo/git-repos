@@ -4,7 +4,12 @@ Copyright © 2024 NAME HERE <EMAIL ADDRESS>
 */
 package main
 
-import "github.com/roberthamel/git-repos/cmd"
+import (
+	_ "github.com/roberthamel/git-repos/cmd/apply"
+	_ "github.com/roberthamel/git-repos/cmd/status"
+
+	"github.com/roberthamel/git-repos/cmd"
+)
 
 func main() {
 	cmd.Execute()

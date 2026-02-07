@@ -81,7 +81,7 @@ func TestAddTimestampToString_InvalidFormat(t *testing.T) {
 	ss, err := gr.AddTimestampToString(ts.String())
 	assert.Equal(t, ss, "")
 	assert.Error(t, err)
-	assert.True(t, strings.HasPrefix(err.Error(), "timestamp does not confirm to RFC3339:"))
+	assert.True(t, strings.HasPrefix(err.Error(), "timestamp does not conform to RFC3339:"))
 }
 
 func TestAddTimestampToString_EmptyString(t *testing.T) {
@@ -90,5 +90,5 @@ func TestAddTimestampToString_EmptyString(t *testing.T) {
 	ss, err := gr.AddTimestampToString("")
 	assert.Equal(t, ss, "")
 	assert.Error(t, err)
-	assert.True(t, strings.HasPrefix(err.Error(), "timestamp does not confirm to RFC3339:"))
+	assert.True(t, strings.HasPrefix(err.Error(), "timestamp does not conform to RFC3339:"))
 }

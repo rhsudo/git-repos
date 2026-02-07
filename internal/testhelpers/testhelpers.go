@@ -42,7 +42,7 @@ func BeforeTest(t *testing.T, filename string) {
 		os.Remove(filename)
 	}
 	dirname := filepath.Dir(filename)
-	err := os.Remove(dirname)
+	err := os.RemoveAll(dirname)
 	assert.NoError(t, err)
 	err = os.MkdirAll(dirname, 0755)
 	assert.NoError(t, err)
