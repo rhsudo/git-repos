@@ -22,6 +22,10 @@ func NewRootCmd() *cobra.Command {
 
 var rootCmd = NewRootCmd()
 
+func RootCmd() *cobra.Command {
+	return rootCmd
+}
+
 func Execute() {
 	cobra.CheckErr(rootCmd.Execute())
 }

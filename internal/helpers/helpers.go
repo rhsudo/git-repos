@@ -36,7 +36,7 @@ func WriteFile(filename, content string) error {
 }
 
 func TruncateFile(filename string) error {
-	file, err := os.OpenFile(filename, os.O_TRUNC, 0644)
+	file, err := os.Create(filename)
 	if err != nil {
 		return err
 	}

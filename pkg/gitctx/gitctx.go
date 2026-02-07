@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -53,7 +54,7 @@ func (gr *GitCtx) String() string {
 func (gr *GitCtx) AddTimestampToString(timestamp string) (string, error) {
 	_, err := time.Parse(time.RFC3339, timestamp)
 	if err != nil {
-		return "", fmt.Errorf("timestamp does not confirm to RFC3339: %v", err)
+		return "", fmt.Errorf("timestamp does not conform to RFC3339: %v", err)
 	}
 	ss := strings.TrimRight(gr.String(), "\n")
 	return fmt.Sprintf("%s [%s]\n", ss, time.Now().Format(time.RFC3339)), nil
@@ -97,4 +98,126 @@ func (gr *GitCtx) validate() []error {
 		return err
 	}
 	return []error{}
+}
+
+// IsRepositoryCloned checks if a repository has been cloned to the given path
+func (gr *GitCtx) IsRepositoryCloned(repoPath string) bool {
+	info, err := os.Stat(filepath.Join(repoPath, ".git"))
+	return err == nil && info.IsDir()
+}
+
+// GetCurrentVersion returns the current SHA or branch of the repository at the given path
+func (gr *GitCtx) GetCurrentVersion(repoPath string) (string, error) {
+	// First check if .git directory exists
+	if !gr.IsRepositoryCloned(repoPath) {
+		return "", fmt.Errorf("repository not cloned at %s", repoPath)
+	}
+
+	// Try to get the current branch first
+	branch, err := gr.getCurrentBranch(repoPath)
+	if err == nil && branch != "" {
+		return branch, nil
+	}
+
+	// Fall back to getting the current SHA
+	sha, err := gr.getCurrentSHA(repoPath)
+	if err != nil {
+		return "", err
+	}
+	return sha, nil
+}
+
+func (gr *GitCtx) getCurrentBranch(repoPath string) (string, error) {
+	output, err := os.ReadFile(filepath.Join(repoPath, ".git", "HEAD"))
+	if err != nil {
+		return "", err
+	}
+
+	// HEAD file contains either "ref: refs/heads/branchname" or a raw SHA
+	headContent := string(output)
+	if len(headContent) > 0 && headContent[0] == 'r' {
+		// It's a ref, extract the branch name
+		parts := strings.Split(strings.TrimSpace(headContent), "/")
+		if len(parts) > 0 {
+			return parts[len(parts)-1], nil
+		}
+	}
+
+	// It's a raw SHA
+	return strings.TrimSpace(headContent), nil
+}
+
+func (gr *GitCtx) getCurrentSHA(repoPath string) (string, error) {
+	output, err := os.ReadFile(filepath.Join(repoPath, ".git", "HEAD"))
+	if err != nil {
+		return "", err
+	}
+
+	// If HEAD contains a ref, we need to resolve it
+	headContent := strings.TrimSpace(string(output))
+	if strings.HasPrefix(headContent, "ref: ") {
+		refPath := strings.TrimPrefix(headContent, "ref: ")
+		refContent, err := os.ReadFile(filepath.Join(repoPath, ".git", refPath))
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(string(refContent)), nil
+	}
+
+	// Already a SHA
+	return headContent, nil
+}
+
+// ReadGitReposFile reads and parses all entries from a .gitrepos file
+func ReadGitReposFile(filename string) ([]*GitCtx, error) {
+	content, err := os.ReadFile(filename)
+	if err != nil {
+		return nil, fmt.Errorf("error reading .gitrepos file: %w", err)
+	}
+
+	var repos []*GitCtx
+	lines := strings.Split(string(content), "\n")
+	for i, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		gr, err := parseGitReposLine(line, filename, i+1)
+		if err != nil {
+			return nil, fmt.Errorf("error parsing line %d: %w", i+1, err)
+		}
+		repos = append(repos, gr)
+	}
+	return repos, nil
+}
+
+func parseGitReposLine(line string, _ string, lineNumber int) (*GitCtx, error) {
+	// Format: -[!?] <repo-url> <subpath> <version> <local-path>
+	// Example: -? https://github.com/user/repo * main . or -! git@host.com/repo sub v1.0 ./path
+	if len(line) == 0 || line[0] != '-' {
+		return nil, fmt.Errorf("invalid format at line %d: missing leading '-': %s", lineNumber, line)
+	}
+
+	// Check for ignore flag
+	ignore := false
+	rest := line[1:]
+	if len(rest) > 0 && rest[0] == '!' {
+		ignore = true
+		rest = strings.TrimSpace(rest[1:])
+	} else if len(rest) > 0 && rest[0] == '?' {
+		rest = strings.TrimSpace(rest[1:])
+	}
+
+	// Split the remaining parts
+	parts := strings.Fields(rest)
+	if len(parts) < 4 {
+		return nil, fmt.Errorf("invalid format at line %d: expected 4+ fields, got %d", lineNumber, len(parts))
+	}
+
+	repoURL := parts[0]
+	subpath := parts[1]
+	version := parts[2]
+	localPath := parts[3]
+
+	return New(repoURL, subpath, version, localPath, ignore)
 }
