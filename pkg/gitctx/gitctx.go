@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -46,6 +47,9 @@ func (gr *GitCtx) String() string {
 	} else {
 		ignore = "?"
 	}
+	if gr.Version == "" {
+		return fmt.Sprintf("-%s %s %s %s\n", ignore, gr.RepoURL, gr.Subpath, gr.LocalPath)
+	}
 	return fmt.Sprintf("-%s %s %s %s %s\n", ignore, gr.RepoURL, gr.Subpath, gr.Version, gr.LocalPath)
 }
 
@@ -80,16 +84,14 @@ func (gr *GitCtx) validate() []error {
 	if gr.RepoURL == "" {
 		err = append(err, errors.New("missing required flag --repo-url"))
 	}
-	if !strings.HasPrefix(gr.RepoURL, "https://") && !strings.HasPrefix(gr.RepoURL, "git@") {
-		err = append(err, errors.New("invalid repo URL. Must start with https:// or git@"))
+	if !strings.HasPrefix(gr.RepoURL, "https://") && !strings.HasPrefix(gr.RepoURL, "git@") &&
+		!strings.HasPrefix(gr.RepoURL, "file://") && !strings.HasPrefix(gr.RepoURL, "/") {
+		err = append(err, errors.New("invalid repo URL. Must start with https://, git@, file://, or /"))
 	}
 	if gr.Subpath == "" {
 		gr.Subpath = "*"
 	}
 	gr.Subpath = strings.TrimPrefix(gr.Subpath, "/")
-	if gr.Version == "" {
-		err = append(err, errors.New("missing required flag --version"))
-	}
 	if gr.LocalPath == "" {
 		gr.LocalPath = "."
 	}
@@ -98,6 +100,26 @@ func (gr *GitCtx) validate() []error {
 		return err
 	}
 	return []error{}
+}
+
+// ResolveDefaultBranch runs `git ls-remote --symref <url> HEAD` and returns the default branch name.
+func ResolveDefaultBranch(repoURL string) (string, error) {
+	cmd := exec.Command("git", "ls-remote", "--symref", repoURL, "HEAD")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve default branch for %s: %w", repoURL, err)
+	}
+	// Output format: "ref: refs/heads/main\tHEAD\n<sha>\tHEAD\n"
+	for _, line := range strings.Split(string(output), "\n") {
+		if strings.HasPrefix(line, "ref: refs/heads/") {
+			parts := strings.Fields(line)
+			if len(parts) >= 2 {
+				branch := strings.TrimPrefix(parts[0], "ref: refs/heads/")
+				return branch, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("could not determine default branch for %s", repoURL)
 }
 
 // IsRepositoryCloned checks if a repository has been cloned to the given path
@@ -191,11 +213,62 @@ func ReadGitReposFile(filename string) ([]*GitCtx, error) {
 	return repos, nil
 }
 
+// UpdateTimestampsInFile rewrites the root .gitrepos file, updating the timestamp
+// for each entry whose LocalPath is in the processedPaths set.
+func UpdateTimestampsInFile(filename string, processedPaths map[string]bool) error {
+	content, err := os.ReadFile(filename)
+	if err != nil {
+		return fmt.Errorf("error reading %s: %w", filename, err)
+	}
+
+	lines := strings.Split(string(content), "\n")
+	var result []string
+	now := time.Now().Format(time.RFC3339)
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			result = append(result, line)
+			continue
+		}
+
+		// Strip existing timestamp if present
+		coreLine := trimmed
+		if idx := strings.Index(trimmed, " ["); idx >= 0 {
+			if end := strings.Index(trimmed[idx:], "]"); end >= 0 {
+				coreLine = strings.TrimSpace(trimmed[:idx])
+			}
+		}
+
+		// Parse to find the local path
+		gr, err := parseGitReposLine(coreLine, filename, 0)
+		if err != nil {
+			result = append(result, line)
+			continue
+		}
+
+		if processedPaths[gr.LocalPath] {
+			result = append(result, fmt.Sprintf("%s [%s]", coreLine, now))
+		} else {
+			result = append(result, line)
+		}
+	}
+
+	return os.WriteFile(filename, []byte(strings.Join(result, "\n")), 0644)
+}
+
 func parseGitReposLine(line string, _ string, lineNumber int) (*GitCtx, error) {
-	// Format: -[!?] <repo-url> <subpath> <version> <local-path>
+	// Format: -[!?] <repo-url> <subpath> [<version>] <local-path> [TIMESTAMP]
 	// Example: -? https://github.com/user/repo * main . or -! git@host.com/repo sub v1.0 ./path
 	if len(line) == 0 || line[0] != '-' {
 		return nil, fmt.Errorf("invalid format at line %d: missing leading '-': %s", lineNumber, line)
+	}
+
+	// Strip trailing timestamp [TIMESTAMP] if present
+	if idx := strings.Index(line, " ["); idx >= 0 {
+		if end := strings.Index(line[idx:], "]"); end >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
 	}
 
 	// Check for ignore flag
@@ -210,14 +283,22 @@ func parseGitReposLine(line string, _ string, lineNumber int) (*GitCtx, error) {
 
 	// Split the remaining parts
 	parts := strings.Fields(rest)
-	if len(parts) < 4 {
-		return nil, fmt.Errorf("invalid format at line %d: expected 4+ fields, got %d", lineNumber, len(parts))
+	if len(parts) < 3 {
+		return nil, fmt.Errorf("invalid format at line %d: expected 3+ fields, got %d", lineNumber, len(parts))
 	}
 
 	repoURL := parts[0]
 	subpath := parts[1]
-	version := parts[2]
-	localPath := parts[3]
+	var version, localPath string
+	if len(parts) == 3 {
+		// 3-field format: <repo-url> <subpath> <local-path> (no version)
+		version = ""
+		localPath = parts[2]
+	} else {
+		// 4+ field format: <repo-url> <subpath> <version> <local-path>
+		version = parts[2]
+		localPath = parts[3]
+	}
 
 	return New(repoURL, subpath, version, localPath, ignore)
 }

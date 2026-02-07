@@ -31,8 +31,8 @@ func TestValidate_EmptyRepoURL(t *testing.T) {
 	if errs[0] != "- missing required flag --repo-url" {
 		t.Errorf("First error = %q; want %q", errs[0], "- missing required flag --repo-url")
 	}
-	if errs[1] != "- invalid repo URL. Must start with https:// or git@" {
-		t.Errorf("Second error = %q; want %q", errs[1], "- invalid repo URL. Must start with https:// or git@")
+	if errs[1] != "- invalid repo URL. Must start with https://, git@, file://, or /" {
+		t.Errorf("Second error = %q; want %q", errs[1], "- invalid repo URL. Must start with https://, git@, file://, or /")
 	}
 }
 
@@ -42,19 +42,23 @@ func TestValidate_InvalidRepoURL(t *testing.T) {
 		t.Errorf("New() with invalid URL returned non-nil gr; want nil")
 	}
 	errs := strings.Split(err.Error(), "\n")
-	if len(errs) != 1 || errs[0] != "- invalid repo URL. Must start with https:// or git@" {
+	if len(errs) != 1 || errs[0] != "- invalid repo URL. Must start with https://, git@, file://, or /" {
 		t.Errorf("Error = %v; want single error about invalid URL", err)
 	}
 }
 
 func TestValidate_EmptyVersion(t *testing.T) {
 	gr, err := New("https://valid.url", "subpath", "", "localPath", false)
-	if gr != nil {
-		t.Errorf("New() with empty version returned non-nil gr; want nil")
+	if err != nil {
+		t.Fatalf("New() error = %v; want nil (version is now optional)", err)
 	}
-	errs := strings.Split(err.Error(), "\n")
-	if len(errs) != 1 || errs[0] != "- missing required flag --version" {
-		t.Errorf("Error = %v; want single error about missing version", err)
+	if gr.Version != "" {
+		t.Errorf("Version = %q; want empty string", gr.Version)
+	}
+	// Versionless format: 3 fields instead of 4
+	expected := "-? https://valid.url subpath localPath\n"
+	if gr.String() != expected {
+		t.Errorf("String() = %q; want %q", gr.String(), expected)
 	}
 }
 
@@ -144,6 +148,95 @@ func TestAddTimestampToString_EmptyString(t *testing.T) {
 		t.Error("AddTimestampToString() returned nil error for empty string; want error")
 	} else if !strings.HasPrefix(err.Error(), "timestamp does not conform to RFC3339:") {
 		t.Errorf("Error = %v; want prefix %q", err, "timestamp does not conform to RFC3339:")
+	}
+}
+
+func TestNew_NoVersion(t *testing.T) {
+	gr, err := New("https://valid.url", "subpath", "", "localPath", false)
+	if err != nil {
+		t.Fatalf("New() error = %v; want nil", err)
+	}
+	expected := "-? https://valid.url subpath localPath\n"
+	if gr.String() != expected {
+		t.Errorf("String() = %q; want %q", gr.String(), expected)
+	}
+}
+
+func TestParseGitReposLine_Versionless(t *testing.T) {
+	// 3-field format: -? <repo-url> <subpath> <local-path>
+	content := "-? https://github.com/user/repo * lib-a\n"
+	filename := "/tmp/git-repos-parseline-test/.gitrepos"
+	dir := "/tmp/git-repos-parseline-test"
+	os.MkdirAll(dir, 0755)
+	defer os.RemoveAll(dir)
+	os.WriteFile(filename, []byte(content), 0644)
+
+	repos, err := ReadGitReposFile(filename)
+	if err != nil {
+		t.Fatalf("ReadGitReposFile() error = %v", err)
+	}
+	if len(repos) != 1 {
+		t.Fatalf("expected 1 repo, got %d", len(repos))
+	}
+	if repos[0].Version != "" {
+		t.Errorf("Version = %q; want empty", repos[0].Version)
+	}
+	if repos[0].LocalPath != "lib-a" {
+		t.Errorf("LocalPath = %q; want 'lib-a'", repos[0].LocalPath)
+	}
+}
+
+func TestParseGitReposLine_WithTimestamp(t *testing.T) {
+	content := "-? https://github.com/user/repo * main lib-a [2024-01-15T10:30:00Z]\n"
+	filename := "/tmp/git-repos-timestamp-test/.gitrepos"
+	dir := "/tmp/git-repos-timestamp-test"
+	os.MkdirAll(dir, 0755)
+	defer os.RemoveAll(dir)
+	os.WriteFile(filename, []byte(content), 0644)
+
+	repos, err := ReadGitReposFile(filename)
+	if err != nil {
+		t.Fatalf("ReadGitReposFile() error = %v", err)
+	}
+	if len(repos) != 1 {
+		t.Fatalf("expected 1 repo, got %d", len(repos))
+	}
+	if repos[0].Version != "main" {
+		t.Errorf("Version = %q; want 'main'", repos[0].Version)
+	}
+	if repos[0].LocalPath != "lib-a" {
+		t.Errorf("LocalPath = %q; want 'lib-a'", repos[0].LocalPath)
+	}
+}
+
+func TestUpdateTimestampsInFile(t *testing.T) {
+	filename := "/tmp/git-repos-update-ts-test/.gitrepos"
+	dir := "/tmp/git-repos-update-ts-test"
+	os.MkdirAll(dir, 0755)
+	defer os.RemoveAll(dir)
+
+	content := "-? https://github.com/user/repo * main lib-a\n-? https://github.com/user/repo2 * v1.0 lib-b\n"
+	os.WriteFile(filename, []byte(content), 0644)
+
+	processed := map[string]bool{"lib-a": true}
+	err := UpdateTimestampsInFile(filename, processed)
+	if err != nil {
+		t.Fatalf("UpdateTimestampsInFile() error = %v", err)
+	}
+
+	result, err := os.ReadFile(filename)
+	if err != nil {
+		t.Fatalf("ReadFile() error = %v", err)
+	}
+
+	lines := strings.Split(string(result), "\n")
+	// First line should have timestamp
+	if !strings.Contains(lines[0], "[") {
+		t.Errorf("line 0 should have timestamp: %q", lines[0])
+	}
+	// Second line should NOT have timestamp
+	if strings.Contains(lines[1], "[") {
+		t.Errorf("line 1 should NOT have timestamp: %q", lines[1])
 	}
 }
 

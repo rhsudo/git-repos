@@ -6,6 +6,7 @@ package main
 
 import (
 	_ "github.com/roberthamel/git-repos/cmd/apply"
+	_ "github.com/roberthamel/git-repos/cmd/clean"
 	_ "github.com/roberthamel/git-repos/cmd/status"
 
 	"github.com/roberthamel/git-repos/cmd"

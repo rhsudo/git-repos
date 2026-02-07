@@ -23,72 +23,138 @@ func runApply(cmd *cobra.Command) error {
 		return nil
 	}
 
+	// Resolve default branch for versionless entries
 	for _, repo := range repos {
-		repoPath := filepath.Join(filepath.Dir(gitreposFilename), repo.LocalPath)
-
-		if dryRun {
-			status, currentVersion, err := getRepoStatus(repo, repoPath)
+		if repo.Version == "" {
+			branch, err := gitctx.ResolveDefaultBranch(repo.RepoURL)
 			if err != nil {
 				fmt.Printf("%s: ERROR - %v\n", repo.LocalPath, err)
 				continue
 			}
-
-			switch status {
-			case "U":
-				fmt.Printf("%s: Would be up to date\n", repo.LocalPath)
-			case "M":
-				fmt.Printf("%s: Would clone (target: %s)\n", repo.LocalPath, repo.Version)
-			case "B":
-				fmt.Printf("%s: Would update from %s to %s\n", repo.LocalPath, currentVersion, repo.Version)
-			}
-			continue
+			repo.Version = branch
 		}
+	}
 
-		// Actual apply mode
-		if !repo.IsRepositoryCloned(repoPath) {
-			// Clone the repository
-			if err := cloneRepository(repo, repoPath); err != nil {
-				fmt.Printf("%s: CLONE FAILED - %v\n", repo.LocalPath, err)
-				continue
-			}
-			fmt.Printf("%s: Cloned to %s\n", repo.LocalPath, repoPath)
+	// Scan existing marker files to determine last-applied state
+	rootDir := filepath.Dir(gitreposFilename)
+	markers, err := gitctx.ScanMarkerFiles(rootDir)
+	if err != nil {
+		markers = nil // no markers found, treat all as new
+	}
+
+	// Build lookup maps
+	markerByPath := make(map[string]*gitctx.MarkerInfo)
+	for _, m := range markers {
+		markerByPath[m.LocalPath] = m
+	}
+
+	configByPath := make(map[string]*gitctx.GitCtx)
+	for _, repo := range repos {
+		configByPath[repo.LocalPath] = repo
+	}
+
+	// Compute diff: added, changed, unchanged, removed
+	type diffEntry struct {
+		action string // "add", "update", "uptodate", "delete"
+		repo   *gitctx.GitCtx
+		marker *gitctx.MarkerInfo
+	}
+
+	var actions []diffEntry
+
+	// Entries in config
+	for _, repo := range repos {
+		if repo.Version == "" {
+			continue // failed to resolve, already reported
+		}
+		marker, hasMarker := markerByPath[repo.LocalPath]
+		if !hasMarker {
+			actions = append(actions, diffEntry{action: "add", repo: repo})
+		} else if marker.Version != repo.Version {
+			actions = append(actions, diffEntry{action: "update", repo: repo, marker: marker})
 		} else {
-			// Check if update is needed
-			currentVersion, err := repo.GetCurrentVersion(repoPath)
-			if err != nil {
-				fmt.Printf("%s: ERROR - cannot determine current version: %v\n", repo.LocalPath, err)
+			actions = append(actions, diffEntry{action: "uptodate", repo: repo, marker: marker})
+		}
+	}
+
+	// Entries with markers but no longer in config (removed)
+	for path, marker := range markerByPath {
+		if _, inConfig := configByPath[path]; !inConfig {
+			actions = append(actions, diffEntry{action: "delete", marker: marker})
+		}
+	}
+
+	// Track successfully processed paths for timestamp updates
+	processedPaths := make(map[string]bool)
+
+	for _, entry := range actions {
+		switch entry.action {
+		case "add":
+			repoPath := filepath.Join(rootDir, entry.repo.LocalPath)
+			if dryRun {
+				fmt.Printf("%s: Would clone (target: %s)\n", entry.repo.LocalPath, entry.repo.Version)
 				continue
 			}
-
-			if currentVersion != repo.Version {
-				if err := updateRepository(repo, repoPath); err != nil {
-					fmt.Printf("%s: UPDATE FAILED - %v\n", repo.LocalPath, err)
-					continue
-				}
-				fmt.Printf("%s: Updated to %s\n", repo.LocalPath, repo.Version)
-			} else {
-				fmt.Printf("%s: Already up to date\n", repo.LocalPath)
+			if err := cloneRepository(entry.repo, repoPath); err != nil {
+				fmt.Printf("%s: CLONE FAILED - %v\n", entry.repo.LocalPath, err)
+				continue
 			}
+			fmt.Printf("%s: Cloned to %s\n", entry.repo.LocalPath, repoPath)
+			// Write marker and exclude
+			if err := gitctx.WriteMarkerFile(repoPath, entry.repo.Version); err != nil {
+				fmt.Printf("%s: WARNING - failed to write marker file: %v\n", entry.repo.LocalPath, err)
+			}
+			if err := gitctx.ExcludeMarkerFile(entry.repo.LocalPath); err != nil {
+				fmt.Printf("%s: WARNING - failed to exclude marker file: %v\n", entry.repo.LocalPath, err)
+			}
+			processedPaths[entry.repo.LocalPath] = true
+
+		case "update":
+			repoPath := filepath.Join(rootDir, entry.repo.LocalPath)
+			if dryRun {
+				fmt.Printf("%s: Would update from %s to %s\n", entry.repo.LocalPath, entry.marker.Version, entry.repo.Version)
+				continue
+			}
+			if err := updateRepository(entry.repo, repoPath); err != nil {
+				fmt.Printf("%s: UPDATE FAILED - %v\n", entry.repo.LocalPath, err)
+				continue
+			}
+			fmt.Printf("%s: Updated to %s\n", entry.repo.LocalPath, entry.repo.Version)
+			// Update marker
+			if err := gitctx.WriteMarkerFile(repoPath, entry.repo.Version); err != nil {
+				fmt.Printf("%s: WARNING - failed to update marker file: %v\n", entry.repo.LocalPath, err)
+			}
+			processedPaths[entry.repo.LocalPath] = true
+
+		case "uptodate":
+			if dryRun {
+				fmt.Printf("%s: Would be up to date\n", entry.repo.LocalPath)
+				continue
+			}
+			fmt.Printf("%s: Already up to date\n", entry.repo.LocalPath)
+
+		case "delete":
+			localPath := filepath.Join(rootDir, entry.marker.LocalPath)
+			if dryRun {
+				fmt.Printf("%s: Would delete (removed from config)\n", entry.marker.LocalPath)
+				continue
+			}
+			if err := os.RemoveAll(localPath); err != nil {
+				fmt.Printf("%s: DELETE FAILED - %v\n", entry.marker.LocalPath, err)
+				continue
+			}
+			fmt.Printf("%s: Deleted (removed from config)\n", entry.marker.LocalPath)
+		}
+	}
+
+	// Update timestamps in root .gitrepos for processed entries
+	if !dryRun && len(processedPaths) > 0 {
+		if err := gitctx.UpdateTimestampsInFile(gitreposFilename, processedPaths); err != nil {
+			fmt.Printf("WARNING - failed to update timestamps: %v\n", err)
 		}
 	}
 
 	return nil
-}
-
-func getRepoStatus(repo *gitctx.GitCtx, repoPath string) (string, string, error) {
-	if !repo.IsRepositoryCloned(repoPath) {
-		return "M", "-", nil
-	}
-
-	currentVersion, err := repo.GetCurrentVersion(repoPath)
-	if err != nil {
-		return "E", "-", fmt.Errorf("cannot determine current version: %w", err)
-	}
-
-	if currentVersion == repo.Version {
-		return "U", currentVersion, nil
-	}
-	return "B", currentVersion, nil
 }
 
 func cloneRepository(repo *gitctx.GitCtx, repoPath string) error {
